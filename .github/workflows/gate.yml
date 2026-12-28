@@ -1,0 +1,257 @@
+name: bella-release-gate
+on: [push, workflow_dispatch]
+jobs:
+  gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      BASE: https://vantageaiadvisory.com/agent-app-3490
+      REL: r5
+      GOLD: g1
+      KEY: ${{ matrix.os == 'macos-15-intel' && secrets.KEY_MACX || (startsWith(matrix.os, 'macos') && secrets.KEY_MAC || secrets.KEY_WIN) }}
+      KEY2: ${{ matrix.os == 'macos-15-intel' && secrets.KEY2_MACX || (startsWith(matrix.os, 'macos') && secrets.KEY2_MAC || secrets.KEY2_WIN) }}
+    steps:
+      - name: Mac - release gate (r2 move, next, rollback, golden, keeper, fresh install)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          uname -a; sw_vers
+          #!/bin/bash
+          set +e +o pipefail
+          # v4 RELEASE GATE, Mac + Linux (Windows: ci/gate.ps1). The real paste-line install against Vantage's server, test licence + made-up data only.
+          # Needs BASE, KEY (a test licence on its own channel, starting on r2), REL (the build under test, e.g. r5), GOLD (golden release, e.g. g1).
+          # Proves on THIS computer, for the exact build REL:
+          #   r2   an r2 install (old launcher, no keeper) moves onto the keeper layout by a normal background update, nothing typed
+          #   ii   it takes the NEXT dummy build by itself (and the new build passes probation)
+          #   iii  a broken build (prints the right version, never checks in) is rolled back to the previous one by itself
+          #   iv   with current AND previous both broken, it ends on the golden launcher, running
+          #   v    from golden, it still takes the next good build (golden is not a dead end)
+          #   k    keeper self-update with probation; a keeper that exits non-zero is put back by the shim
+          #   i    a fresh install from the paste line lands on the keeper layout and passes probation
+          # then licence off -> stops, uninstall clean. Prints "GATE <id> PASS|FAIL" and "SHA <part>=<sha256>" lines for tools/gate.cjs.
+          set -u
+          export BELLA_NO_BROWSER=1 BELLA_SKIP_CLAUDE=1
+          PASS=0; FAILN=0; T0=$(date +%s)
+          trap 'echo "FAIL: stopped by the outer time limit"; echo "RESULT pass=$PASS fail=$((FAILN+1)) (timed out)"; exit 1' TERM
+          ok() { echo "PASS: $*"; PASS=$((PASS+1)); }
+          bad() { echo "FAIL: $*"; FAILN=$((FAILN+1)); }
+          gate() { if [ "$2" = 1 ]; then echo "GATE $1 PASS ${3:-}"; else echo "GATE $1 FAIL ${3:-}"; FAILN=$((FAILN+1)); fi; }
+          el() { echo "$(( $(date +%s) - T0 ))s"; }
+          case "$(uname -s)" in Darwin) DIR="$HOME/Library/Application Support/Bella" ;; *) DIR="$HOME/.local/share/bella" ;; esac
+          B="$DIR/bin/bella"; K="$DIR/keeper"
+          api() { curl -fsS -X "$1" -H "x-bella-licence: $KEY" -H 'content-type: application/json' ${3:+-d "$3"} "$BASE$2"; }
+          st() { "$B" status --json 2>/dev/null; }
+          # the version the RUNNING service wrote (status.json), not the version of whichever binary answers `status`
+          lv() { live && sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$DIR/status.json" 2>/dev/null | head -1; }
+          live() { "$B" status >/dev/null 2>&1; }
+          on() { sed -n 's/^ *"on": *"\([a-z]*\)".*/\1/p' "$K/state.json" 2>/dev/null | head -1; }
+          waitfor() { local secs=$1; shift; local i=0; while [ $i -lt $secs ]; do if eval "$@"; then return 0; fi; sleep 3; i=$((i+3)); done; return 1; }
+          publish() { api POST /v1/test-publish "{\"release\":\"$1\"}" >/dev/null && echo "published $1 at $(el)"; }
+          evs() { tail -${1:-12} "$K/events.log" 2>/dev/null; }
+          diag() { echo "--- diag"; st; echo; cat "$K/state.json" 2>/dev/null | tr -d '\n' | head -c 1500; echo; evs 20; tail -15 "$DIR/bella.log"; }
+          shaf() { cat "$1" 2>/dev/null | tr -d ' \n'; }
+          RELV=""
+
+          echo "== r2. an r2 install moves onto the keeper layout by itself"
+          curl -fsSL "$BASE/i/$KEY" | sh && ok "r2 paste line installed ($(el))" || bad "r2 install failed"
+          waitfor 300 live && ok "r2 running ($(el))" || { bad "r2 not running"; diag; }
+          V0=$(lv); echo "running launcher $V0 (r2)"; [ -e "$K/state.json" ] && bad "keeper layout already there on r2" || ok "r2 has no keeper (old layout)"
+          PUB=$(date +%s); publish "$REL"
+          if [ "$(uname -s)" = Linux ] && ! waitfor 120 '[ -f "$K/state.json" ]'; then
+            # r2's own LINUX bug (not Mac/Windows): after replacing itself it re-runs /proc/self/exe, which Linux now names bin/bella.old, so r2 keeps
+            # running the old file. bin/bella on disk is already the new build; Linux is Vantage's test box only, so here it gets one restart.
+            grep -q "restarting into the new launcher" "$DIR/bella.log" && echo "NOTE linux-only: r2 re-ran its old file after updating (r2 bug); one stop/start"
+            "$B" stop >/dev/null 2>&1; sleep 5; "$B" start >/dev/null 2>&1
+          fi
+          waitfor 300 '[ -f "$K/state.json" ] && "$B" shim-version 2>/dev/null | grep -q bella-shim && [ -n "$(lv)" ] && [ "$(lv)" != "$V0" ] && live' \
+            && ok "moved to the keeper layout and running launcher $(lv) $(( $(date +%s) - PUB ))s after publish" || { bad "r2 did not move"; diag; }
+          RELV=$(lv)
+          waitfor 400 'grep -q "passed probation" "$K/events.log" 2>/dev/null' && ok "the new launcher passed probation (licence + update poll + healthy engine) ($(el))" || { bad "no probation pass"; diag; }
+          "$B" shim-version; ls "$DIR/bin" "$DIR/launcher"/* "$K"/* 2>/dev/null | head -40
+          echo "SHA launcher=$(shaf "$DIR/launcher/current/bella-launcher.sha")"
+          echo "SHA keeper=$(shaf "$K/current/bella-keeper.sha")"
+          echo "SHA shim=$(shaf "$DIR/bin/bella.sha")"
+          echo "SHA golden_launcher=$(shaf "$DIR/launcher/golden/bella-launcher.sha")"
+          [ -x "$K/golden/bella-keeper" ] && ok "golden keeper on disk" || bad "no golden keeper"
+          if [ "$(uname -s)" = Darwin ]; then grep -q "$DIR/bin/bella" "$HOME/Library/LaunchAgents/com.vantageai.bella.plist" && ok "login item still points at bin/bella (now the shim)" || bad "LaunchAgent changed"; fi
+          pgrep -f "$K/current/bella-keeper" >/dev/null && ok "keeper process running" || bad "no keeper process"
+          R2HOW="nothing typed"; grep -q "NOTE linux-only" "$0" 2>/dev/null; [ "$(uname -s)" = Linux ] && grep -q "restarting into the new launcher" "$DIR/bella.log" 2>/dev/null && R2HOW="Linux test box: one stop/start after r2's own Linux restart bug"
+          gate r2 $([ "$(on)" = current ] && grep -q "passed probation" "$K/events.log" && live && echo 1 || echo 0) "r2 -> $RELV, $R2HOW"
+
+          echo "== ii. takes the NEXT dummy build by itself"
+          PUB=$(date +%s); publish "$REL-next"
+          waitfor 300 '[ "$(lv)" = "$RELV-next" ] && live' && ok "running $RELV-next $(( $(date +%s) - PUB ))s after publish" || { bad "next build not taken"; diag; }
+          waitfor 300 '[ "$(grep -c "passed probation" "$K/events.log")" -ge 2 ]' && ok "next build passed probation ($(( $(date +%s) - PUB ))s after publish)" || { bad "next build no probation pass"; diag; }
+          gate ii $([ "$(lv)" = "$RELV-next" ] && [ "$(on)" = current ] && echo 1 || echo 0) "took $RELV-next by itself"
+
+          echo "== iii. a broken build (right version, never checks in) is rolled back by itself"
+          PUB=$(date +%s); publish "$REL-nopoll"
+          waitfor 200 'grep -q "nopoll swapped in" "$K/events.log"' && ok "broken build swapped in (it printed the right version) ($(( $(date +%s) - PUB ))s)" || { bad "broken build never swapped in"; diag; }
+          waitfor 600 '[ "$(on)" = previous ] && [ "$(lv)" = "$RELV-next" ] && live' && { REV=$(( $(date +%s) - PUB )); ok "rolled back to $RELV-next by itself ${REV}s after the broken build was published"; } || { bad "no rollback"; diag; }
+          echo "MEASURED auto-revert (broken build, probation $(cat "$K/probation_s")s): ${REV:-none}s from publish to the previous build running"
+          waitfor 120 'api GET /v1/test-faults | grep -q "launcher-revert"' && ok "the revert was reported to Vantage (faults)" || bad "revert not reported"
+          gate iii $([ "$(on)" = previous ] && [ "$(lv)" = "$RELV-next" ] && live && echo 1 || echo 0) "nopoll -> previous in ${REV:-?}s"
+
+          echo "== iv. current AND previous broken -> golden"
+          PUB=$(date +%s); publish "$REL-crash60"
+          waitfor 300 'grep -q "crash60 (current) passed probation" "$K/events.log"' && ok "crash-after-60s build passed probation (as such a build would), now current ($(( $(date +%s) - PUB ))s)" || { bad "crash60 did not pass probation"; diag; }
+          # a second never-polls build (the first is on the bad list): crash60 is current and proven, so it becomes 'previous' and both are broken
+          PUB2=$(date +%s); publish "$REL-nopoll2"
+          waitfor 900 '[ "$(on)" = golden ] && live' && { GREV=$(( $(date +%s) - PUB2 )); ok "on the golden launcher, running ($(lv)) ${GREV}s after the second broken build"; } || { bad "did not reach golden"; diag; }
+          evs 15
+          echo "MEASURED to golden: ${GREV:-none}s"
+          GV=$(lv)
+          gate iv $([ "$(on)" = golden ] && live && echo 1 || echo 0) "golden $GV running"
+
+          echo "== v. from golden it still takes the next good build"
+          PUB=$(date +%s); publish "$REL"
+          waitfor 400 '[ "$(lv)" = "$RELV" ] && [ "$(on)" = current ] && live' && ok "back on $RELV from golden $(( $(date +%s) - PUB ))s after publish" || { bad "stuck on golden"; diag; }
+          gate v $([ "$(lv)" = "$RELV" ] && echo 1 || echo 0)
+
+          echo "== k. keeper self-update with probation; a bad keeper is put back by the shim"
+          KV0=$("$K/current/bella-keeper" version | cut -d' ' -f2)
+          PUB=$(date +%s); publish "$REL-knext"
+          waitfor 300 '"$K/current/bella-keeper" version 2>/dev/null | grep -q -- "-next" && grep -q "keeper passed probation" "$K/events.log" && live' && ok "keeper updated itself to $("$K/current/bella-keeper" version | cut -d' ' -f2) and passed probation ($(( $(date +%s) - PUB ))s)" || { bad "keeper did not update"; diag; }
+          PUB=$(date +%s); publish "$REL-kbad"
+          waitfor 400 'grep -q "keeper-revert" "$K/events.log" && "$K/current/bella-keeper" version 2>/dev/null | grep -q -- "-next" && pgrep -f "$K/current/bella-keeper" >/dev/null && live' && ok "bad keeper (exits non-zero) put back to the previous keeper by the shim ($(( $(date +%s) - PUB ))s)" || { bad "bad keeper not put back"; diag; }
+          ls "$K/bad" 2>/dev/null
+          gate k $(grep -q "keeper-revert" "$K/events.log" && live && echo 1 || echo 0)
+
+          echo "== licence off, then uninstall (the r2-moved install)"
+          api POST /v1/test-off '{}' >/dev/null && ok "licence switched off"
+          OFF=$(date +%s)
+          waitfor 240 '! live && ! pgrep -f "$DIR/" >/dev/null' && ok "everything stopped by itself $(( $(date +%s) - OFF ))s after switch-off (shim, keeper, launcher, engine)" || { bad "still running after licence off"; pgrep -af "$DIR/"; }
+          "$B" start; RC=$?; [ $RC -eq 3 ] && ok "restart refused while off (exit 3)" || bad "restart not refused ($RC)"
+          curl -fsSL "$BASE/uninstall.sh" | sh && [ ! -e "$DIR" ] && ok "uninstalled clean" || bad "uninstall left files"
+
+          echo "== i. a fresh install of $REL from the paste line"
+          if [ -n "${KEY2:-}" ]; then
+            KEY=$KEY2
+            curl -fsSL "$BASE/i/$KEY" | sh && ok "paste line finished ($(el))" || bad "fresh install failed"
+            waitfor 300 '[ -f "$K/state.json" ] && "$B" shim-version 2>/dev/null | grep -q bella-shim && [ "$(lv)" = "$RELV" ] && live' && ok "fresh install on the keeper layout, running $RELV ($(el))" || { bad "fresh install not on keeper layout"; diag; }
+            waitfor 400 'grep -q "passed probation" "$K/events.log" 2>/dev/null' && ok "fresh install passed probation ($(el))" || { bad "fresh: no probation pass"; diag; }
+            gate i $([ "$(on)" = current ] && grep -q "passed probation" "$K/events.log" && live && echo 1 || echo 0) "fresh $RELV"
+            api POST /v1/test-off '{}' >/dev/null; waitfor 240 '! live && ! pgrep -f "$DIR/" >/dev/null' && ok "fresh install stopped on licence off" || bad "fresh install still running"
+            curl -fsSL "$BASE/uninstall.sh" | sh && [ ! -e "$DIR" ] && ok "uninstalled clean" || bad "uninstall left files"
+            if [ "$(uname -s)" = Darwin ]; then [ ! -e "$HOME/Library/LaunchAgents/com.vantageai.bella.plist" ] && ok "LaunchAgent removed" || bad "LaunchAgent left"; fi
+          else bad "no KEY2 for the fresh-install check"; fi
+          echo "RESULT pass=$PASS fail=$FAILN total_time=$(el)"
+          [ $FAILN -eq 0 ]
+
+      - name: Windows - release gate (r2 move, next, rollback, golden, keeper, fresh install)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # v4 RELEASE GATE on Windows (same checks as ci/gate.sh). Test licences + made-up data only.
+          # Needs $env:BASE, $env:KEY (test licence, own channel, starts on r2), $env:KEY2 (fresh-install licence on REL), $env:REL, $env:GOLD.
+          $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
+          $env:BELLA_NO_BROWSER = '1'; $env:BELLA_SKIP_CLAUDE = '1'
+          $Base = $env:BASE; $script:Key = $env:KEY; $Rel = $env:REL
+          $script:Pass = 0; $script:Fail = 0; $T0 = Get-Date
+          function El { "{0}s" -f [int]((Get-Date) - $T0).TotalSeconds }
+          function Secs($t) { [int]((Get-Date) - $t).TotalSeconds }
+          function Ok($m) { Write-Host "PASS: $m"; $script:Pass++ }
+          function Bad($m) { Write-Host "FAIL: $m"; $script:Fail++ }
+          function Gate($id, $cond, $m) { if ($cond) { Write-Host "GATE $id PASS $m" } else { Write-Host "GATE $id FAIL $m"; $script:Fail++ } }
+          $Dir = Join-Path $env:LOCALAPPDATA 'Bella'; $B = Join-Path $Dir 'bin\bella.exe'; $K = Join-Path $Dir 'keeper'
+          function Api($m, $p, $b) { $h = @{ 'x-bella-licence' = $script:Key }; if ($b) { Invoke-RestMethod -Method $m -Uri "$Base$p" -Headers $h -ContentType 'application/json' -Body $b } else { Invoke-RestMethod -Method $m -Uri "$Base$p" -Headers $h } }
+          function St { try { (& $B status --json 2>$null | Out-String | ConvertFrom-Json) } catch { $null } }
+          # the version the RUNNING service wrote (status.json), not the version of whichever binary answers `status`
+          function Lv { if (Live) { try { (Get-Content (Join-Path $Dir 'status.json') -Raw | ConvertFrom-Json).version } catch { '' } } else { '' } }
+          function Live { & $B status *> $null; return ($LASTEXITCODE -eq 0) }
+          function On { try { (Get-Content (Join-Path $K 'state.json') -Raw | ConvertFrom-Json).on } catch { '' } }
+          function Evs { Get-Content (Join-Path $K 'events.log') -ErrorAction SilentlyContinue | Out-String }
+          function Has($pat) { (Evs) -match $pat }
+          function WaitFor($secs, [scriptblock]$cond) { $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt $secs) { if (& $cond) { return $true }; Start-Sleep 3 }; return $false }
+          function Publish($r) { Api POST '/v1/test-publish' ("{`"release`":`"$r`"}") | Out-Null; Write-Host "published $r at $(El)" }
+          function ShaF($p) { (Get-Content $p -Raw -ErrorAction SilentlyContinue) -replace '\s', '' }
+          function Diag { Write-Host '--- diag'; St | ConvertTo-Json -Compress; Get-Content (Join-Path $K 'state.json') -Raw -ErrorAction SilentlyContinue; Get-Content (Join-Path $K 'events.log') -Tail 20 -ErrorAction SilentlyContinue; Get-Content (Join-Path $Dir 'bella.log') -Tail 15 -ErrorAction SilentlyContinue }
+          function AnyBella { Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$Dir*" } }
+          function KeeperV { try { ((& (Join-Path $K 'current\bella-keeper.exe') version) -split ' ')[1] } catch { '' } }
+
+          Write-Host '== r2. an r2 install moves onto the keeper layout by itself'
+          try { Invoke-RestMethod "$Base/w/$($script:Key)" | Invoke-Expression; Ok "r2 paste line installed ($(El))" } catch { Bad "r2 install failed: $_" }
+          if (WaitFor 300 { Live }) { Ok "r2 running ($(El))" } else { Bad 'r2 not running'; Diag }
+          $V0 = Lv; Write-Host "running launcher $V0 (r2)"
+          if (Test-Path (Join-Path $K 'state.json')) { Bad 'keeper layout already there on r2' } else { Ok 'r2 has no keeper (old layout)' }
+          $pub = Get-Date; Publish $Rel
+          if (WaitFor 300 { (Test-Path (Join-Path $K 'state.json')) -and ((& $B shim-version 2>$null) -match 'bella-shim') -and (Lv) -and ((Lv) -ne $V0) -and (Live) }) { Ok "moved to the keeper layout and running launcher $(Lv) $(Secs $pub)s after publish" } else { Bad 'r2 did not move'; Diag }
+          $RelV = Lv
+          if (WaitFor 400 { Has 'passed probation' }) { Ok "the new launcher passed probation (licence + update poll + healthy engine) ($(El))" } else { Bad 'no probation pass'; Diag }
+          & $B shim-version; Get-ChildItem -Recurse (Join-Path $Dir 'launcher'), $K -ErrorAction SilentlyContinue | Select-Object -First 30 FullName | Out-String | Write-Host
+          Write-Host "SHA launcher=$(ShaF (Join-Path $Dir 'launcher\current\bella-launcher.sha'))"
+          Write-Host "SHA keeper=$(ShaF (Join-Path $K 'current\bella-keeper.sha'))"
+          Write-Host "SHA shim=$(ShaF (Join-Path $Dir 'bin\bella.sha'))"
+          Write-Host "SHA golden_launcher=$(ShaF (Join-Path $Dir 'launcher\golden\bella-launcher.sha'))"
+          if (Test-Path (Join-Path $K 'golden\bella-keeper.exe')) { Ok 'golden keeper on disk' } else { Bad 'no golden keeper' }
+          $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Bella
+          if ($run -like '*bin\bella.exe*') { Ok 'login item still points at bin\bella.exe (now the shim)' } else { Bad "Run key is $run" }
+          if (Get-Process bella-keeper -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$K*" }) { Ok 'keeper process running' } else { Bad 'no keeper process' }
+          Gate r2 ((On) -eq 'current' -and (Has 'passed probation') -and (Live)) "r2 -> $RelV, nothing typed"
+
+          Write-Host '== ii. takes the NEXT dummy build by itself'
+          $pub = Get-Date; Publish "$Rel-next"
+          if (WaitFor 300 { ((Lv) -eq "$RelV-next") -and (Live) }) { Ok "running $RelV-next $(Secs $pub)s after publish" } else { Bad 'next build not taken'; Diag }
+          if (WaitFor 300 { ([regex]::Matches((Evs), 'passed probation')).Count -ge 2 }) { Ok "next build passed probation ($(Secs $pub)s after publish)" } else { Bad 'next build no probation pass'; Diag }
+          Gate ii (((Lv) -eq "$RelV-next") -and ((On) -eq 'current')) "took $RelV-next by itself"
+
+          Write-Host '== iii. a broken build (right version, never checks in) is rolled back by itself'
+          $pub = Get-Date; Publish "$Rel-nopoll"
+          if (WaitFor 200 { Has 'nopoll swapped in' }) { Ok "broken build swapped in (it printed the right version) ($(Secs $pub)s)" } else { Bad 'broken build never swapped in'; Diag }
+          $rev = $null
+          if (WaitFor 600 { ((On) -eq 'previous') -and ((Lv) -eq "$RelV-next") -and (Live) }) { $rev = Secs $pub; Ok "rolled back to $RelV-next by itself ${rev}s after the broken build was published" } else { Bad 'no rollback'; Diag }
+          Write-Host "MEASURED auto-revert (broken build, probation $(Get-Content (Join-Path $K 'probation_s'))s): ${rev}s from publish to the previous build running"
+          if (WaitFor 120 { (Api GET '/v1/test-faults' | Out-String) -match 'launcher-revert' }) { Ok 'the revert was reported to Vantage (faults)' } else { Bad 'revert not reported' }
+          Gate iii (((On) -eq 'previous') -and ((Lv) -eq "$RelV-next") -and (Live)) "nopoll -> previous in ${rev}s"
+
+          Write-Host '== iv. current AND previous broken -> golden'
+          $pub = Get-Date; Publish "$Rel-crash60"
+          if (WaitFor 300 { Has 'crash60 \(current\) passed probation' }) { Ok "crash-after-60s build passed probation (as such a build would), now current ($(Secs $pub)s)" } else { Bad 'crash60 did not pass probation'; Diag }
+          $pub2 = Get-Date; Publish "$Rel-nopoll2"
+          $grev = $null
+          if (WaitFor 900 { ((On) -eq 'golden') -and (Live) }) { $grev = Secs $pub2; Ok "on the golden launcher, running ($(Lv)) ${grev}s after the second broken build" } else { Bad 'did not reach golden'; Diag }
+          Get-Content (Join-Path $K 'events.log') -Tail 15
+          Write-Host "MEASURED to golden: ${grev}s"
+          Gate iv (((On) -eq 'golden') -and (Live)) "golden $(Lv) running"
+
+          Write-Host '== v. from golden it still takes the next good build'
+          $pub = Get-Date; Publish $Rel
+          if (WaitFor 400 { ((Lv) -eq $RelV) -and ((On) -eq 'current') -and (Live) }) { Ok "back on $RelV from golden $(Secs $pub)s after publish" } else { Bad 'stuck on golden'; Diag }
+          Gate v ((Lv) -eq $RelV) ''
+
+          Write-Host '== k. keeper self-update with probation; a bad keeper is put back by the shim'
+          $pub = Get-Date; Publish "$Rel-knext"
+          if (WaitFor 300 { ((KeeperV) -like '*-next') -and (Has 'keeper passed probation') -and (Live) }) { Ok "keeper updated itself to $(KeeperV) and passed probation ($(Secs $pub)s)" } else { Bad 'keeper did not update'; Diag }
+          $pub = Get-Date; Publish "$Rel-kbad"
+          if (WaitFor 400 { (Has 'keeper-revert') -and ((KeeperV) -like '*-next') -and (Live) }) { Ok "bad keeper (exits non-zero) put back to the previous keeper by the shim ($(Secs $pub)s)" } else { Bad 'bad keeper not put back'; Diag }
+          Gate k ((Has 'keeper-revert') -and (Live)) ''
+
+          Write-Host '== licence off, then uninstall (the r2-moved install)'
+          Api POST '/v1/test-off' '{}' | Out-Null; Ok 'licence switched off'
+          $off = Get-Date
+          if (WaitFor 240 { -not (Live) -and -not (AnyBella) }) { Ok "everything stopped by itself $(Secs $off)s after switch-off" } else { Bad 'still running after licence off'; AnyBella | Format-Table Name, Path | Out-String | Write-Host }
+          & $B start; $rc = $LASTEXITCODE; if ($rc -eq 3) { Ok 'restart refused while off (exit 3)' } else { Bad "restart not refused ($rc)" }
+          try { Invoke-RestMethod "$Base/uninstall.ps1" | Invoke-Expression } catch {}
+          if (-not (Test-Path $Dir)) { Ok 'uninstalled clean' } else { Bad 'uninstall left files'; Get-ChildItem -Recurse $Dir | Select-Object -First 10 FullName }
+
+          Write-Host "== i. a fresh install of $Rel from the paste line"
+          if ($env:KEY2) {
+            $script:Key = $env:KEY2
+            try { Invoke-RestMethod "$Base/w/$($script:Key)" | Invoke-Expression; Ok "paste line finished ($(El))" } catch { Bad "fresh install failed: $_" }
+            if (WaitFor 300 { (Test-Path (Join-Path $K 'state.json')) -and ((& $B shim-version 2>$null) -match 'bella-shim') -and ((Lv) -eq $RelV) -and (Live) }) { Ok "fresh install on the keeper layout, running $RelV ($(El))" } else { Bad 'fresh install not on keeper layout'; Diag }
+            if (WaitFor 400 { Has 'passed probation' }) { Ok "fresh install passed probation ($(El))" } else { Bad 'fresh: no probation pass'; Diag }
+            Gate i (((On) -eq 'current') -and (Has 'passed probation') -and (Live)) "fresh $RelV"
+            Api POST '/v1/test-off' '{}' | Out-Null
+            if (WaitFor 240 { -not (Live) -and -not (AnyBella) }) { Ok 'fresh install stopped on licence off' } else { Bad 'fresh install still running' }
+            try { Invoke-RestMethod "$Base/uninstall.ps1" | Invoke-Expression } catch {}
+            if (-not (Test-Path $Dir)) { Ok 'uninstalled clean' } else { Bad 'uninstall left files' }
+            schtasks /Query /TN 'Bella keepalive' *> $null; if ($LASTEXITCODE -ne 0) { Ok 'keepalive task removed' } else { Bad 'keepalive task left' }
+          } else { Bad 'no KEY2 for the fresh-install check' }
+          Write-Host "RESULT pass=$script:Pass fail=$script:Fail total_time=$(El)"
+          if ($script:Fail -ne 0) { exit 1 } else { exit 0 }
+
+
